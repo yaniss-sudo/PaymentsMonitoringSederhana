@@ -3,20 +3,19 @@
 namespace App\Http\Controllers;
 
 use App\Models\GatewayTransaction;
+use App\Services\ProofOcrVerifier;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 
 class GatewayController extends Controller
 {
-    // 0. Halaman utama daftar transaksi di Payment Gateway Simulator (internal/admin demo)
     public function index()
     {
         $transactions = GatewayTransaction::latest()->get();
         return view('gateway-index', compact('transactions'));
     }
 
-    // 1. Endpoint API dipanggil oleh Toko (Port 8080) saat pelanggan checkout
     public function createTransaction(Request $request)
     {
         if ($request->bearerToken() !== env('GATEWAY_API_KEY')) {
@@ -48,14 +47,12 @@ class GatewayController extends Controller
         ], 201);
     }
 
-    // 2. Halaman Simulator Pembayaran QRIS (opsional untuk pantauan internal)
     public function showSimulator(string $trxId)
     {
         $trx = GatewayTransaction::where('trx_id', $trxId)->firstOrFail();
         return view('simulator', compact('trx'));
     }
 
-    // 3. Aksi jika tombol diklik langsung dari halaman web simulator
     public function simulatePay(string $trxId)
     {
         $trx = GatewayTransaction::where('trx_id', $trxId)->firstOrFail();
@@ -66,7 +63,6 @@ class GatewayController extends Controller
             : 'Status lunas tersimpan, tetapi Webhook ke Toko gagal (' . $response->status() . ').');
     }
 
-    // 4. Endpoint API internal dipanggil oleh Toko (Port 8080) via localhost (tanpa ekspos port 8090 ke client)
     public function apiConfirmPay(Request $request, string $trxId)
     {
         if ($request->bearerToken() !== env('GATEWAY_API_KEY')) {
@@ -84,7 +80,77 @@ class GatewayController extends Controller
         ], $response->successful() ? 200 : 502);
     }
 
-    // Helper: tandai SETTLED dan kirim Webhook bertanda tangan HMAC-SHA256 ke Toko (Port 8080)
+    // Endpoint utama: terima foto bukti dari Toko (8080), validasi OCR & akun kasir, lalu kirim webhook
+    public function submitProof(Request $request, string $trxId, ProofOcrVerifier $verifier)
+    {
+        if ($request->bearerToken() !== env('GATEWAY_API_KEY')) {
+            return response()->json(['message' => 'Unauthorized Gateway Key'], 401);
+        }
+
+        $trx = GatewayTransaction::where('trx_id', $trxId)->firstOrFail();
+
+        if ($trx->status === 'SETTLED') {
+            return response()->json([
+                'trx_id'  => $trx->trx_id,
+                'status'  => 'SETTLED',
+                'message' => 'Transaksi sudah lunas sebelumnya.',
+            ]);
+        }
+
+        $request->validate([
+            'proof' => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:4096'],
+        ]);
+
+        $file = $request->file('proof');
+        $hash = hash_file('sha256', $file->getRealPath());
+
+        // Tolak jika file gambar bukti yang sama pernah dipakai pada transaksi lain
+        if (GatewayTransaction::where('proof_hash', $hash)->where('id', '!=', $trx->id)->exists()) {
+            return response()->json([
+                'message' => 'Bukti pembayaran ini sudah pernah digunakan pada transaksi lain.',
+            ], 422);
+        }
+
+        $path = $file->store('gateway-proofs', 'public');
+        $fullPath = storage_path('app/public/' . $path);
+
+        // Jalankan pembacaan OCR & pengecekan akun kasir
+        $check = $verifier->verify($fullPath, (int) $trx->amount, $trx->order_code);
+
+        if (!$check['valid']) {
+            $trx->update([
+                'status'            => 'REJECTED',
+                'proof_path'        => $path,
+                'proof_hash'        => $hash,
+                'proof_uploaded_at' => now(),
+                'notes'             => $check['reason'],
+            ]);
+
+            return response()->json([
+                'trx_id'   => $trx->trx_id,
+                'status'   => 'REJECTED',
+                'message'  => $check['reason'],
+                'ocr_text' => $check['raw_text'],
+            ], 422);
+        }
+
+        $trx->update([
+            'proof_path'        => $path,
+            'proof_hash'        => $hash,
+            'proof_uploaded_at' => now(),
+            'notes'             => $check['reason'],
+        ]);
+
+        $response = $this->settleAndDispatchWebhook($trx);
+
+        return response()->json([
+            'trx_id'            => $trx->trx_id,
+            'status'            => $trx->status,
+            'message'           => $check['reason'],
+            'webhook_delivered' => $response->successful(),
+        ], $response->successful() ? 200 : 502);
+    }
+
     private function settleAndDispatchWebhook(GatewayTransaction $trx)
     {
         if ($trx->status !== 'SETTLED') {
