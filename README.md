@@ -1,58 +1,182 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+# AXEN Pay — Payment Gateway Simulator & OCR Proof Verifier
 
-<p align="center">
-<a href="https://github.com/laravel/framework/actions"><img src="https://github.com/laravel/framework/workflows/tests/badge.svg" alt="Build Status"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/dt/laravel/framework" alt="Total Downloads"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/v/laravel/framework" alt="Latest Stable Version"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
-</p>
+Aplikasi Laravel **independen** (berjalan privat di `127.0.0.1:8090`) yang mensimulasikan layanan *Payment Gateway* otomatis untuk ekosistem **WIDS Shop (`:8080`)** dan **OVERSEE (`:8000`)**.  
+Aplikasi ini mengelola pembuatan transaksi tagihan, memverifikasi gambar bukti transfer/QRIS menggunakan **Tesseract OCR** (memeriksa keunikan hash SHA-256, kata kunci transaksi berhasil, kecocokan nominal, dan akun kasir resmi), lalu mengirimkan *webhook* pelunasan bertanda tangan **HMAC-SHA256** ke toko.
 
-## About Laravel
-
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
-
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
-
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
-
-## Learning Laravel
-
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework.
-
-In addition, [Laracasts](https://laracasts.com) contains thousands of video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
-
-You can also watch bite-sized lessons with real-world projects on [Laravel Learn](https://laravel.com/learn), where you will be guided through building a Laravel application from scratch while learning PHP fundamentals.
-
-## Agentic Development
-
-Laravel's predictable structure and conventions make it ideal for AI coding agents like Claude Code, Cursor, and GitHub Copilot. Install [Laravel Boost](https://laravel.com/docs/ai) to supercharge your AI workflow:
-
-```bash
-composer require laravel/boost --dev
-
-php artisan boost:install
+```text
+  [ WIDS Shop :8080 ]  ──(1. POST /api/transactions, Bearer GATEWAY_API_KEY)──►  [ AXEN Pay :8090 ] (Privat)
+           │                                                                      • Simpan tagihan (TRX-...)
+           ├──(2. POST /api/transactions/{trxId}/submit-proof + file gambar)────► • Cek anti-duplikat SHA-256
+           │                                                                      • Tesseract OCR (ind+eng)
+           │                                                                      • Validasi nominal & akun kasir
+           │                                                                      • Tandai SETTLED / REJECTED
+           │                                                                             │
+           └◄───────────────(3. POST /api/payment/webhook + HMAC Signature)──────────────┘
 ```
 
-Boost provides your agent 15+ tools and skills that help agents build Laravel applications while following best practices.
+## Pembagian Peran Sistem
 
-## Contributing
+| Komponen | Tanggung Jawab |
+|---|---|
+| **AXEN Pay (`127.0.0.1:8090`)** | Pembuatan ID transaksi (`TRX-...`), penyimpanan bukti transfer, pemindaian OCR (`ProofOcrVerifier`), validasi akun kasir penerima, anti-duplikat hash, dan pengiriman *webhook* pelunasan |
+| **WIDS Shop (`:8080`)** | Etalase pelanggan, penerimaan unggahan bukti bayar, penerima *webhook* pelunasan, dan pemicu penerbitan voucher ke OVERSEE |
+| **OVERSEE (`:8000`)** | Sumber kebenaran kode voucher, masa aktif, dan kebijakan akses jaringan pada router ESP32 |
 
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
+---
 
-## Code of Conduct
+## 1. Fitur Utama
 
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
+- **API Pembuatan Tagihan (`POST /api/transactions`):** Menerima data pesanan (`order_code`, `amount`, `customer_name`, `package_name`, `callback_url`) dari WIDS Shop dan menerbitkan nomor transaksi unik berawalan `TRX-`.
+- **Verifikasi Bukti Pembayaran Berbasis OCR (`ProofOcrVerifier`):** Memindai foto/screenshot struk menggunakan **Tesseract OCR** lokal (bahasa Indonesia & Inggris) dengan 4 lapis validasi:
+  1. **Anti-Duplikat (`SHA-256`):** Menolak file gambar yang sudah pernah digunakan pada transaksi lain.
+  2. **Deteksi Struk Sah:** Memastikan terbaca minimal 2 indikator transaksi pembayaran (`berhasil`, `sukses`, `lunas`, `selesai`, `qris`, `transfer`, `pembayaran`, `nominal`, dll.).
+  3. **Kecocokan Nominal:** Memastikan angka nominal pada struk sama persis dengan nilai tagihan pesanan (mendukung format `2.000`, `2,000`, maupun `2000`).
+  4. **Validasi Akun Kasir Resmi (`GATEWAY_RECIPIENT_ACCOUNTS`):** Memastikan nama merchant, nama penerima, atau nomor rekening/e-wallet tujuan pada struk cocok dengan daftar akun kasir resmi.
+- **Webhook Bertanda Tangan Kriptografi (HMAC-SHA256):** Setelah transaksi berstatus `SETTLED`, gateway menghitung *signature* `hash_hmac('sha256', "{trx_id}|{order_code}|{amount}|SETTLED", GATEWAY_WEBHOOK_SECRET)` dan mengirimkannya ke `callback_url` WIDS Shop.
+- **Dasbor Audit & Simulator Web (`/` dan `/pay/{trxId}`):** Menampilkan riwayat transaksi gateway beserta status (`PENDING`, `SETTLED`, `REJECTED`), catatan hasil pemeriksaan OCR, dan tombol simulasi pelunasan manual bila diperlukan.
 
-## Security Vulnerabilities
+---
 
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
+## 2. Kebutuhan
 
-## License
+- **PHP ^8.3** dan **Composer**
+- Ekstensi **`pdo_sqlite`**, **`fileinfo`**, dan **`curl`**
+- **Tesseract OCR** beserta paket bahasa Indonesia dan Inggris terpasang di sistem operasi:
+  - Arch / EndeavourOS:
+    ```bash
+    sudo pacman -S tesseract tesseract-data-ind tesseract-data-eng
+    ```
+  - Ubuntu / Debian:
+    ```bash
+    sudo apt install tesseract-ocr tesseract-ocr-ind tesseract-ocr-eng
+    ```
+- **Database:** SQLite (bawaan, terpisah dari database OVERSEE maupun WIDS Shop)
 
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+---
+
+## 3. Struktur Proyek
+
+```text
+app/
+  Http/Controllers/
+    GatewayController.php     API transaksi, penerimaan bukti OCR, simulator web, & pengirim webhook
+  Models/
+    GatewayTransaction.php    Model transaksi gateway (trx_id, status, proof_path, proof_hash, notes, dll.)
+  Services/
+    ProofOcrVerifier.php      Mesin pembaca teks Tesseract OCR & validasi nominal + akun kasir
+database/migrations/
+  ..._create_gateway_transactions_table.php
+  ..._add_proof_fields_to_gateway_transactions_table.php
+resources/views/
+  gateway-index.blade.php     Dasbor riwayat transaksi payment gateway
+  simulator.blade.php         Halaman simulasi pembayaran per transaksi
+routes/
+  api.php                     Endpoint API privat (/api/transactions, /submit-proof, /confirm)
+  web.php                     Dasbor audit gateway & simulator web
+```
+
+---
+
+## 4. Instalasi
+
+```bash
+# 1. Masuk ke direktori proyek Payment Gateway
+cd Payment-simulator
+
+# 2. Pasang dependensi PHP
+composer install
+
+# 3. Siapkan file .env
+cp .env.example .env
+php artisan key:generate
+
+# 4. Siapkan database SQLite, jalankan migrasi, dan aktifkan storage link
+touch database/database.sqlite
+php artisan migrate
+php artisan storage:link
+
+# 5. Bersihkan cache konfigurasi
+php artisan config:clear
+
+# 6. Jalankan server secara privat di localhost port 8090
+php artisan serve --host=127.0.0.1 --port=8090
+```
+
+> **Isolasi Jaringan:** Server ini cukup dijalankan pada `127.0.0.1:8090` (tidak perlu diekspos ke internet/Cloudflare Tunnel) karena seluruh interaksi dilakukan secara *backend-to-backend* oleh WIDS Shop (`:8080`).
+
+---
+
+## 5. Konfigurasi `.env`
+
+Setelah mengubah `.env`, jalankan `php artisan config:clear`.
+
+| Variabel | Keterangan |
+|---|---|
+| `APP_NAME` | Nama layanan gateway, mis. `"AXEN Pay"` |
+| `APP_URL` | `http://127.0.0.1:8090` |
+| `DB_CONNECTION` | `sqlite` |
+| `GATEWAY_API_KEY` | Token autentikasi Bearer dari WIDS Shop, **wajib sama persis** dengan `GATEWAY_API_KEY` di `.env` WIDS Shop |
+| `GATEWAY_WEBHOOK_SECRET` | Kunci rahasia penandatanganan HMAC-SHA256, **wajib sama persis** dengan `GATEWAY_WEBHOOK_SECRET` di `.env` WIDS Shop |
+| `GATEWAY_RECIPIENT_ACCOUNTS` | Daftar nama merchant, nama pemegang rekening, dan nomor rekening/e-wallet kasir resmi yang sah (dipisahkan tanda koma), contoh: `"AXEN,AXEN WIFI,AXEN HOTSPOT,456789012345678,081234567890"` |
+
+---
+
+## 6. Referensi Rute & API
+
+### API Privat (Header `Authorization: Bearer <GATEWAY_API_KEY>`)
+
+| Metode | Endpoint | Fungsi |
+|---|---|---|
+| `POST` | `/api/transactions` | Mendaftarkan tagihan baru dari WIDS Shop (`order_code`, `amount`, `callback_url`, `customer_name`, `package_name`) |
+| `POST` | `/api/transactions/{trxId}/submit-proof` | Menerima unggahan gambar bukti bayar (`proof`), memvalidasi hash SHA-256 + Tesseract OCR + akun kasir, lalu mengirim *webhook* ke `callback_url` jika valid |
+| `POST` | `/api/transactions/{trxId}/confirm` | Konfirmasi pelunasan langsung via API (tanpa OCR, untuk pengujian internal) |
+
+### Web Dasbor & Simulator (`http://127.0.0.1:8090`)
+
+| Metode | URL | Fungsi |
+|---|---|---|
+| `GET` | `/` | Daftar seluruh transaksi gateway beserta status, waktu bayar, dan catatan hasil OCR |
+| `GET` | `/pay/{trxId}` | Halaman detail transaksi dan simulator pembayaran manual |
+| `POST` | `/pay/{trxId}/confirm` | Simulasi konfirmasi pembayaran dari antarmuka web gateway |
+
+---
+
+## 7. Format Payload Webhook ke WIDS Shop
+
+Saat transaksi dinyatakan valid (`SETTLED`), AXEN Pay mengirimkan permintaan `POST` JSON ke `callback_url` milik WIDS Shop (`http://127.0.0.1:8080/api/payment/webhook`):
+
+```json
+{
+  "trx_id": "TRX-ABCD1234EF",
+  "order_code": "JY0R6VV2RYTX",
+  "amount": 2000,
+  "status": "SETTLED",
+  "signature": "<hmac_sha256_dari_trx_id|order_code|amount|SETTLED>"
+}
+```
+
+---
+
+## 8. Troubleshooting
+
+| Gejala | Penyebab & Solusi |
+|---|---|
+| `Mesin OCR gagal membaca gambar bukti pembayaran` | Paket `tesseract` belum terinstal atau tidak berada di `PATH`. Jalankan `tesseract --version` untuk memastikan instalasi. |
+| `Penerima pada bukti transfer tidak cocok dengan akun kasir resmi` | Nama merchant atau nomor rekening yang tercetak pada struk belum terdaftar di `GATEWAY_RECIPIENT_ACCOUNTS` pada `.env`. Tambahkan nilainya lalu jalankan `php artisan config:clear`. |
+| `Nominal Rp X tidak ditemukan pada bukti pembayaran` | Angka nominal pada gambar struk buram atau berbeda dari harga paket yang dipesan. |
+| `Bukti pembayaran ini sudah pernah digunakan pada transaksi lain` | File gambar yang sama persis (`proof_hash` SHA-256 identik) sudah pernah dipakai sebelumnya. Gunakan bukti transfer baru. |
+| `Unauthorized Gateway Key` (HTTP `401`) | Nilai `GATEWAY_API_KEY` di `.env` AXEN Pay dan WIDS Shop tidak sama. |
+| `Status lunas tersimpan, tetapi Webhook ke Toko gagal` | Server WIDS Shop (`:8080`) belum aktif atau `GATEWAY_WEBHOOK_SECRET` di kedua aplikasi tidak cocok. |
+| `attempt to write a readonly database` | Beri izin tulis pada folder database dan storage: `chmod -R ug+rw database storage bootstrap/cache`. |
+
+---
+
+## 9. Keamanan & Batasan
+
+- **Keamanan:**
+  - Seluruh endpoint API dilindungi Bearer token (`GATEWAY_API_KEY`).
+  - *Webhook* dilindungi tanda tangan kriptografi **HMAC-SHA256** sehingga hanya permintaan sah dari AXEN Pay yang dapat melunaskan pesanan di WIDS Shop.
+  - Pemeriksaan sidik jari file **SHA-256** mencegah serangan pemakaian ulang (*replay*) bukti transfer yang sama pada pesanan berbeda.
+  - Pemeriksaan penerima (`GATEWAY_RECIPIENT_ACCOUNTS`) mencegah lolosnya bukti transfer yang ditujukan ke rekening pihak lain.
+- **Batasan:**
+  - Proyek ini merupakan simulator *payment gateway* untuk keperluan pengembangan dan pengujian akademik; untuk transaksi finansial nyata, integrasikan dengan penyedia *payment gateway* berizin (seperti Midtrans atau Xendit) menggunakan struktur *webhook* yang serupa.
