@@ -180,3 +180,7 @@ Saat transaksi dinyatakan valid (`SETTLED`), AXEN Pay mengirimkan permintaan `PO
   - Pemeriksaan penerima (`GATEWAY_RECIPIENT_ACCOUNTS`) mencegah lolosnya bukti transfer yang ditujukan ke rekening pihak lain.
 - **Batasan:**
   - Proyek ini merupakan simulator *payment gateway* untuk keperluan pengembangan dan pengujian akademik; untuk transaksi finansial nyata, integrasikan dengan penyedia *payment gateway* berizin (seperti Midtrans atau Xendit) menggunakan struktur *webhook* yang serupa.
+
+Sebelum menggunakan, Terlebih dahulu lakukan instalasi Projec berikut :
+1. https://github.com/yaniss-sudo/monitoringsederhana
+2. https://github.com/yaniss-sudo/monitoringsederhanaLink
