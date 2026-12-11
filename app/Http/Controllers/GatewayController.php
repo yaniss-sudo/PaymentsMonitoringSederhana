@@ -9,7 +9,7 @@ use Illuminate\Support\Str;
 
 class GatewayController extends Controller
 {
-    // 0. Halaman utama daftar transaksi di Payment Gateway Simulator
+    // 0. Halaman utama daftar transaksi di Payment Gateway Simulator (internal/admin demo)
     public function index()
     {
         $transactions = GatewayTransaction::latest()->get();
@@ -48,18 +48,45 @@ class GatewayController extends Controller
         ], 201);
     }
 
-    // 2. Halaman Simulator Pembayaran QRIS (dibuka di browser/HP saat demo)
+    // 2. Halaman Simulator Pembayaran QRIS (opsional untuk pantauan internal)
     public function showSimulator(string $trxId)
     {
         $trx = GatewayTransaction::where('trx_id', $trxId)->firstOrFail();
         return view('simulator', compact('trx'));
     }
 
-    // 3. Aksi saat tombol "Simulasi Bayar Berhasil" ditekan -> tembak Webhook ke Port 8080
+    // 3. Aksi jika tombol diklik langsung dari halaman web simulator
     public function simulatePay(string $trxId)
     {
         $trx = GatewayTransaction::where('trx_id', $trxId)->firstOrFail();
+        $response = $this->settleAndDispatchWebhook($trx);
 
+        return back()->with('status', $response->successful()
+            ? 'Pembayaran berhasil disimulasikan & Webhook terkirim ke Toko!'
+            : 'Status lunas tersimpan, tetapi Webhook ke Toko gagal (' . $response->status() . ').');
+    }
+
+    // 4. Endpoint API internal dipanggil oleh Toko (Port 8080) via localhost (tanpa ekspos port 8090 ke client)
+    public function apiConfirmPay(Request $request, string $trxId)
+    {
+        if ($request->bearerToken() !== env('GATEWAY_API_KEY')) {
+            return response()->json(['message' => 'Unauthorized Gateway Key'], 401);
+        }
+
+        $trx = GatewayTransaction::where('trx_id', $trxId)->firstOrFail();
+        $response = $this->settleAndDispatchWebhook($trx);
+
+        return response()->json([
+            'trx_id'            => $trx->trx_id,
+            'status'            => $trx->status,
+            'webhook_delivered' => $response->successful(),
+            'webhook_response'  => $response->json(),
+        ], $response->successful() ? 200 : 502);
+    }
+
+    // Helper: tandai SETTLED dan kirim Webhook bertanda tangan HMAC-SHA256 ke Toko (Port 8080)
+    private function settleAndDispatchWebhook(GatewayTransaction $trx)
+    {
         if ($trx->status !== 'SETTLED') {
             $trx->update([
                 'status'  => 'SETTLED',
@@ -67,24 +94,18 @@ class GatewayController extends Controller
             ]);
         }
 
-        // Buat signature HMAC-SHA256 layaknya Midtrans/Xendit
         $signature = hash_hmac(
             'sha256',
             "{$trx->trx_id}|{$trx->order_code}|{$trx->amount}|SETTLED",
             env('GATEWAY_WEBHOOK_SECRET')
         );
 
-        // Kirim Webhook POST ke proyek kedua (Port 8080)
-        $response = Http::timeout(5)->post($trx->callback_url, [
+        return Http::timeout(8)->post($trx->callback_url, [
             'trx_id'     => $trx->trx_id,
             'order_code' => $trx->order_code,
             'amount'     => $trx->amount,
             'status'     => 'SETTLED',
             'signature'  => $signature,
         ]);
-
-        return back()->with('status', $response->successful()
-            ? 'Pembayaran berhasil disimulasikan & Webhook terkirim ke Toko!'
-            : 'Status lunas tersimpan, tetapi Webhook ke Toko gagal (' . $response->status() . ').');
     }
 }
