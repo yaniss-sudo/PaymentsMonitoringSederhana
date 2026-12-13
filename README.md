@@ -3,6 +3,10 @@
 Aplikasi Laravel **independen** (berjalan privat di `127.0.0.1:8090`) yang mensimulasikan layanan *Payment Gateway* otomatis untuk ekosistem **WIDS Shop (`:8080`)** dan **OVERSEE (`:8000`)**.  
 Aplikasi ini mengelola pembuatan transaksi tagihan, memverifikasi gambar bukti transfer/QRIS menggunakan **Tesseract OCR** (memeriksa keunikan hash SHA-256, kata kunci transaksi berhasil, kecocokan nominal, dan akun kasir resmi), lalu mengirimkan *webhook* pelunasan bertanda tangan **HMAC-SHA256** ke toko.
 
+> **Prasyarat Ekosistem Terkait:** Sebelum menggunakan layanan ini dalam alur penuh, pastikan dua proyek berikut telah diinstal dan dikonfigurasi:
+> 1. **OVERSEE (Pusat WIDS, Voucher Terkunci Node & Buku Besar Master):** https://github.com/yaniss-sudo/monitoringsederhana
+> 2. **WIDS Shop (Etalase Pelanggan, Mitra Kasir & Stok Voucher):** https://github.com/yaniss-sudo/monitoringsederhanaLink
+
 ```text
   [ WIDS Shop :8080 ]  ──(1. POST /api/transactions, Bearer GATEWAY_API_KEY)──►  [ AXEN Pay :8090 ] (Privat)
            │                                                                      • Simpan tagihan (TRX-...)
@@ -12,6 +16,10 @@ Aplikasi ini mengelola pembuatan transaksi tagihan, memverifikasi gambar bukti t
            │                                                                      • Tandai SETTLED / REJECTED
            │                                                                             │
            └◄───────────────(3. POST /api/payment/webhook + HMAC Signature)──────────────┘
+                    │
+                    ├──► Potong 1 stok kuota mitra kasir node terkait (WIDS Shop :8080)
+                    ├──► Terbitkan voucher terkunci node (OVERSEE :8000)
+                    └──► Catat salinan nota ritel ke Buku Besar Master (OVERSEE :8000)
 ```
 
 ## Pembagian Peran Sistem
@@ -19,8 +27,8 @@ Aplikasi ini mengelola pembuatan transaksi tagihan, memverifikasi gambar bukti t
 | Komponen | Tanggung Jawab |
 |---|---|
 | **AXEN Pay (`127.0.0.1:8090`)** | Pembuatan ID transaksi (`TRX-...`), penyimpanan bukti transfer, pemindaian OCR (`ProofOcrVerifier`), validasi akun kasir penerima, anti-duplikat hash, dan pengiriman *webhook* pelunasan |
-| **WIDS Shop (`:8080`)** | Etalase pelanggan, penerimaan unggahan bukti bayar, penerima *webhook* pelunasan, dan pemicu penerbitan voucher ke OVERSEE |
-| **OVERSEE (`:8000`)** | Sumber kebenaran kode voucher, masa aktif, dan kebijakan akses jaringan pada router ESP32 |
+| **WIDS Shop (`:8080`)** | Etalase pelanggan & cek stok per node, pengelolaan mitra kasir (`1 Kasir = 1 Node`) & kuota stok voucher, penerimaan unggahan bukti bayar, penerima *webhook* pelunasan, pemotongan stok kasir otomatis, dan pemicu penerbitan voucher ke OVERSEE |
+| **OVERSEE (`:8000`)** | Pusat kendali WIDS, pembuatan akun Admin Pengelola WIDS Shop, sumber kebenaran kode voucher terkunci node (`node_id`), buku besar seluruh nota transaksi (grosir & ritel), serta kebijakan akses jaringan pada router ESP32 |
 
 ---
 
@@ -32,7 +40,7 @@ Aplikasi ini mengelola pembuatan transaksi tagihan, memverifikasi gambar bukti t
   2. **Deteksi Struk Sah:** Memastikan terbaca minimal 2 indikator transaksi pembayaran (`berhasil`, `sukses`, `lunas`, `selesai`, `qris`, `transfer`, `pembayaran`, `nominal`, dll.).
   3. **Kecocokan Nominal:** Memastikan angka nominal pada struk sama persis dengan nilai tagihan pesanan (mendukung format `2.000`, `2,000`, maupun `2000`).
   4. **Validasi Akun Kasir Resmi (`GATEWAY_RECIPIENT_ACCOUNTS`):** Memastikan nama merchant, nama penerima, atau nomor rekening/e-wallet tujuan pada struk cocok dengan daftar akun kasir resmi.
-- **Webhook Bertanda Tangan Kriptografi (HMAC-SHA256):** Setelah transaksi berstatus `SETTLED`, gateway menghitung *signature* `hash_hmac('sha256', "{trx_id}|{order_code}|{amount}|SETTLED", GATEWAY_WEBHOOK_SECRET)` dan mengirimkannya ke `callback_url` WIDS Shop.
+- **Webhook Bertanda Tangan Kriptografi (HMAC-SHA256):** Setelah transaksi berstatus `SETTLED`, gateway menghitung *signature* `hash_hmac('sha256', "{trx_id}|{order_code}|{amount}|SETTLED", GATEWAY_WEBHOOK_SECRET)` dan mengirimkannya ke `callback_url` WIDS Shop, yang kemudian otomatis memotong stok kuota kasir node terkait dan menerbitkan voucher di OVERSEE.
 - **Dasbor Audit & Simulator Web (`/` dan `/pay/{trxId}`):** Menampilkan riwayat transaksi gateway beserta status (`PENDING`, `SETTLED`, `REJECTED`), catatan hasil pemeriksaan OCR, dan tombol simulasi pelunasan manual bila diperlukan.
 
 ---
@@ -114,6 +122,7 @@ Setelah mengubah `.env`, jalankan `php artisan config:clear`.
 |---|---|
 | `APP_NAME` | Nama layanan gateway, mis. `"AXEN Pay"` |
 | `APP_URL` | `http://127.0.0.1:8090` |
+| `APP_TIMEZONE` | Setel ke `Asia/Jakarta` agar stempel waktu selaras dengan WIDS Shop dan OVERSEE |
 | `DB_CONNECTION` | `sqlite` |
 | `GATEWAY_API_KEY` | Token autentikasi Bearer dari WIDS Shop, **wajib sama persis** dengan `GATEWAY_API_KEY` di `.env` WIDS Shop |
 | `GATEWAY_WEBHOOK_SECRET` | Kunci rahasia penandatanganan HMAC-SHA256, **wajib sama persis** dengan `GATEWAY_WEBHOOK_SECRET` di `.env` WIDS Shop |
@@ -180,7 +189,3 @@ Saat transaksi dinyatakan valid (`SETTLED`), AXEN Pay mengirimkan permintaan `PO
   - Pemeriksaan penerima (`GATEWAY_RECIPIENT_ACCOUNTS`) mencegah lolosnya bukti transfer yang ditujukan ke rekening pihak lain.
 - **Batasan:**
   - Proyek ini merupakan simulator *payment gateway* untuk keperluan pengembangan dan pengujian akademik; untuk transaksi finansial nyata, integrasikan dengan penyedia *payment gateway* berizin (seperti Midtrans atau Xendit) menggunakan struktur *webhook* yang serupa.
-
-Sebelum menggunakan, Terlebih dahulu lakukan instalasi Projec berikut :
-1. https://github.com/yaniss-sudo/monitoringsederhana
-2. https://github.com/yaniss-sudo/monitoringsederhanaLink
